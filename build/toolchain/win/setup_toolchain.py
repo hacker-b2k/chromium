@@ -22,6 +22,15 @@ import gn_helpers
 
 SCRIPT_DIR = os.path.dirname(__file__)
 SDK_VERSION = '10.0.28000.0'
+
+# LOCAL PATCH (chromium-x64): the Windows SDK required by this revision
+# (SDK_VERSION) is not always installed under the registry's non-writable
+# KitsRoot (C:\Program Files (x86)\Windows Kits\10). When this env var points
+# at a directory containing Include\<SDK_VERSION> and Lib\<SDK_VERSION>, the
+# SDK include/lib paths reported by vcvarsall.bat are replaced with ones from
+# that root. The MSVC compiler paths still come from the installed Visual
+# Studio. Leave the env var unset to keep upstream behaviour.
+SDK_ROOT_OVERRIDE = os.environ.get('CHROMIUM_WINDOWS_SDK_ROOT', '')
 MSVC_DIR = re.compile('^.*/VC/Tools/MSVC/[^/]+/include$')
 WINDOWS_KITS_DIR = re.compile(r'^(.*/Windows Kits/\d+/Include/[^/]+)/.*')
 
@@ -106,6 +115,47 @@ def _LoadEnvFromBat(args):
     if popen.returncode != 0:
         raise Exception('"%s" failed with error %d' % (args, popen.returncode))
     return variables.decode(errors='ignore')
+
+
+def _RewriteSdkPaths(output_of_set):
+    """LOCAL PATCH (chromium-x64): replaces every Windows SDK include/lib path
+    in a `set` dump with the equivalents from SDK_ROOT_OVERRIDE.
+
+    vcvarsall.bat always resolves the Windows SDK from the registry's KitsRoot,
+    which cannot be pointed elsewhere and is typically not writable. Dropping
+    the SDK-owned entries and re-adding them from the override root lets the
+    build use a newer SDK than the one installed system-wide.
+    """
+    sdk_inc = os.path.join(SDK_ROOT_OVERRIDE, 'Include', SDK_VERSION)
+    sdk_lib = os.path.join(SDK_ROOT_OVERRIDE, 'Lib', SDK_VERSION)
+    extra_include = [
+        os.path.join(sdk_inc, 'ucrt'),
+        os.path.join(sdk_inc, 'shared'),
+        os.path.join(sdk_inc, 'um'),
+        os.path.join(sdk_inc, 'winrt'),
+        os.path.join(sdk_inc, 'cppwinrt'),
+    ]
+    extra_lib = [
+        os.path.join(sdk_lib, 'ucrt', 'x64'),
+        os.path.join(sdk_lib, 'um', 'x64'),
+    ]
+
+    out_lines = []
+    for line in output_of_set.splitlines():
+        name, sep, value = line.partition('=')
+        if sep and name.lower() in ('include', 'lib', 'libpath'):
+            kept = [
+                p
+                for p in value.split(';')
+                if p and 'windows kits' not in p.lower()
+            ]
+            if name.lower() == 'include':
+                kept = kept + extra_include
+            elif name.lower() == 'lib':
+                kept = kept + extra_lib
+            line = name + '=' + ';'.join(kept)
+        out_lines.append(line)
+    return '\n'.join(out_lines)
 
 
 def _LoadToolchainEnv(cpu, toolchain_root, sdk_dir, target_store):
@@ -206,8 +256,11 @@ def _LoadToolchainEnv(cpu, toolchain_root, sdk_dir, target_store):
         # Explicitly specifying the SDK version to build with to avoid accidentally
         # building with a new and untested SDK. This should stay in sync with the
         # packaged toolchain in build/vs_toolchain.py.
-        args.append(SDK_VERSION)
+        if not SDK_ROOT_OVERRIDE:
+            args.append(SDK_VERSION)
         variables = _LoadEnvFromBat(args)
+        if SDK_ROOT_OVERRIDE:
+            variables = _RewriteSdkPaths(variables)
     return _ExtractImportantEnvironment(variables)
 
 
