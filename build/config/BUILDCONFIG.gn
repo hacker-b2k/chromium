@@ -600,7 +600,8 @@ foreach(_target_type,
       }
 
       if (!defined(use_libcxx_modules)) {
-        use_libcxx_modules = is_clang
+        # Custom: disable libc++ modules (fixes __Cr inline-symbol link errors with this clang)
+        use_libcxx_modules = false
       }
 
       if (filter_include(
@@ -745,7 +746,8 @@ foreach(_target_type,
       }
 
       if (!defined(use_libcxx_modules)) {
-        use_libcxx_modules = is_clang
+        # Custom: disable libc++ modules (fixes __Cr inline-symbol link errors with this clang)
+        use_libcxx_modules = false
       }
 
       if (filter_include(

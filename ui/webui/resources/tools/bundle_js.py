@@ -22,6 +22,51 @@ import node  # noqa: E402
 import node_modules  # noqa: E402
 
 
+# Junction-safe path mapping: if children of the source root (e.g.
+# third_party, out) are NTFS junctions pointing to another drive, rollup and
+# esbuild resolve node_modules imports to their physical targets. Map those
+# physical paths back to the logical paths under the source root so that
+# depfiles end up with valid, relative paths.
+_JUNCTION_MAP = None
+
+
+def _get_junction_map():
+  global _JUNCTION_MAP
+  if _JUNCTION_MAP is not None:
+    return _JUNCTION_MAP
+  _JUNCTION_MAP = []
+  try:
+    import ctypes
+    from ctypes import wintypes
+    GetFileAttributesW = ctypes.windll.kernel32.GetFileAttributesW
+    GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
+    GetFileAttributesW.restype = wintypes.DWORD
+    FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+    for name in os.listdir(_SRC_PATH):
+      logical = os.path.join(_SRC_PATH, name)
+      attrs = GetFileAttributesW(logical)
+      if attrs != 0xFFFFFFFF and (attrs & FILE_ATTRIBUTE_REPARSE_POINT):
+        try:
+          real = os.path.realpath(logical)
+          if os.path.normcase(real) != os.path.normcase(logical):
+            _JUNCTION_MAP.append((os.path.normcase(real), logical))
+        except OSError:
+          pass
+  except (OSError, AttributeError, ImportError):
+    pass
+  return _JUNCTION_MAP
+
+
+def _to_logical_path(path_str):
+  # Accept both 'D:\\' and 'D:/' style separators.
+  normalized = path_str.replace('/', os.sep)
+  cased = os.path.normcase(normalized)
+  for real, logical in _get_junction_map():
+    if cased == real or cased.startswith(real + os.sep):
+      return logical + normalized[len(real):]
+  return path_str
+
+
 def _request_list_path(out_folder, target_name):
   # Using |target_name| as a prefix which is guaranteed to be unique within the
   # same folder, to avoid problems when multiple bundle_js() targets in the
@@ -32,6 +77,15 @@ def _request_list_path(out_folder, target_name):
 def _get_dep_path(dep, host_url, out_folder):
   if dep.startswith(host_url):
     return dep.replace(host_url, os.path.relpath(out_folder, _CWD))
+  if os.path.isabs(dep):
+    # Absolute paths from rollup (via node_modules through NTFS junctions)
+    # are physical D: paths. _CWD (ninja build dir) is also on D: because
+    # out/ is a junction to D:. Relativize directly against _CWD.
+    try:
+      return os.path.relpath(dep, _CWD)
+    except ValueError:
+      # Different drive - fallback to logical path conversion
+      return os.path.relpath(_to_logical_path(dep), _CWD)
   elif not (dep.startswith('chrome://') or dep.startswith('//')):
     return os.path.relpath(out_folder, _CWD) + '/' + dep
   return dep

@@ -286,15 +286,44 @@ def validateRootDir(root_dir, gen_dir, root_gen_dir, is_ios):
 def validateDefinitionDeps(
   definitions_files, target_path, gen_dir, root_gen_dir, definitions
 ):
+  # Chromium source trees may keep large directories on another drive and expose
+  # them through directory junctions. TypeScript can report the physical target
+  # path, so map it back to the logical source path before comparing paths.
+  junction_map = {}
+  file_attribute_reparse_point = 0x400
+  for entry in os.scandir(_SRC_DIR):
+    try:
+      attributes = entry.stat(follow_symlinks=False).st_file_attributes
+    except (AttributeError, OSError):
+      continue
+    if not attributes & file_attribute_reparse_point:
+      continue
+    target = os.path.realpath(entry.path)
+    junction_map[target.lower()] = entry.path
+
+  def logical_path(path):
+    path = os.path.abspath(path)
+    physical = os.path.realpath(path).lower()
+    for target, logical in junction_map.items():
+      if physical == target or physical.startswith(target + os.sep):
+        suffix = physical[len(target):].lstrip('\\/')
+        return os.path.join(logical, suffix) if suffix else logical
+    return path
+
+  def relative_path(path, start):
+    path = logical_path(path)
+    start = logical_path(start)
+    if os.path.splitdrive(path)[0].lower() != os.path.splitdrive(start)[0].lower():
+      return path.replace('\\', '/')
+    return os.path.relpath(path, start).replace('\\', '/')
+
   # Root gen dir relative to the current working directory (essentially 'gen')
-  gen_dir_from_build = os.path.normpath(
-    os.path.join(gen_dir, root_gen_dir)
-  ).replace('\\', '/')
+  gen_dir_from_build = relative_path(
+    os.path.join(logical_path(gen_dir), root_gen_dir), _CWD
+  )
 
   def getPathFromCwd(exception):
-    return os.path.relpath(os.path.join(_SRC_DIR, exception), _CWD).replace(
-      '\\', '/'
-    )
+    return relative_path(os.path.join(_SRC_DIR, exception), _CWD)
 
   # TODO(https://crbug.com/326005022): Determine if the following are actually
   # safe for computation of gn input values.
@@ -312,17 +341,15 @@ def validateDefinitionDeps(
   missing_inputs = []
   for f in definitions_files:
     # File path relative to the current working directory.
-    f_from_cwd = os.path.relpath(f, _CWD).replace('\\', '/')
+    f_from_cwd = relative_path(f, _CWD)
     is_gen_file = f_from_cwd.startswith(gen_dir_from_build)
-    f_from_gen = os.path.relpath(f, gen_dir).replace('\\', '/')
+    f_from_gen = relative_path(f, gen_dir)
     if (
       not is_gen_file
       and f_from_gen not in definitions_normalized
       and not any(f_from_cwd.startswith(exception) for exception in exceptions)
     ):
-      missing_inputs.append(
-        os.path.relpath(f_from_cwd, _SRC_DIR).replace('\\', '/')
-      )
+      missing_inputs.append(relative_path(f_from_cwd, _SRC_DIR))
 
   if not missing_inputs:
     return True, None
