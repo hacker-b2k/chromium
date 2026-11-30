@@ -18,6 +18,7 @@
 #include "extensions/browser/extension_host.h"
 #include "extensions/browser/extension_registry.h"
 #include "extensions/browser/extension_registry_observer.h"
+#include "extensions/common/api/extension_action/action_info.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/views/bubble/bubble_dialog_delegate_view.h"
 #include "ui/views/widget/widget_observer.h"
@@ -79,6 +80,9 @@ class ExtensionPopup : public views::BubbleDialogDelegateView,
   void AddedToWidget() override;
   views::View* GetInitiallyFocusedView() override;
 
+  // DialogDelegate:
+  // (GetCornerRadius is not virtual, use set_corner_radius() instead)
+
   // views::WidgetObserver:
   void OnWidgetDestroying(views::Widget* widget) override;
   void OnWidgetTreeActivated(views::Widget* root_widget,
@@ -114,6 +118,9 @@ class ExtensionPopup : public views::BubbleDialogDelegateView,
   // Returns the most recently constructed popup. For testing only.
   static ExtensionPopup* last_popup_for_testing();
 
+  // Returns custom corner radius from extension manifest, or nullopt for system default.
+  std::optional<int> GetExtensionCornerRadius() const { return corner_radius_; }
+
  private:
   ExtensionPopup(BrowserWindowInterface* browser,
                  std::unique_ptr<extensions::ExtensionViewHost> host,
@@ -148,6 +155,9 @@ class ExtensionPopup : public views::BubbleDialogDelegateView,
       withheld_from_view_;
 
   raw_ptr<ExtensionViewViews> extension_view_;
+
+  // Custom corner radius from extension manifest (0-100, nullopt = system default).
+  std::optional<int> corner_radius_;
 
   base::ScopedObservation<extensions::ExtensionRegistry,
                           extensions::ExtensionRegistryObserver>

@@ -217,6 +217,16 @@ std::unique_ptr<ActionInfo> ActionInfo::Load(
                                 : ActionInfo::DefaultState::kDisabled;
   }
 
+  // Read the action's corner radius (optional).
+  if (const base::Value* corner_radius = dict.Find(keys::kActionCornerRadius)) {
+    if (!corner_radius->is_int() || corner_radius->GetInt() < 0 ||
+        corner_radius->GetInt() > 100) {
+      *error = errors::kInvalidActionCornerRadius;
+      return nullptr;
+    }
+    result->corner_radius = corner_radius->GetInt();
+  }
+
   bool supports_icon_variants =
       IconVariantsInfo::SupportsIconVariants(*extension);
   const base::Value* icon_variants_value = dict.Find(keys::kIconVariants);

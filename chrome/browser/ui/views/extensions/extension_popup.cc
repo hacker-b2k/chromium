@@ -17,6 +17,8 @@
 #include "components/web_modal/web_modal_utils.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/web_contents.h"
+#include "extensions/common/api/extension_action/action_info.h"
+#include "extensions/browser/extension_registry.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/base/mojom/dialog_button.mojom.h"
 #include "ui/gfx/geometry/insets.h"
@@ -29,6 +31,7 @@
 #include "ui/views/style/platform_style.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/window/dialog_client_view.h"
+#include "ui/views/window/dialog_delegate.h"
 
 #if defined(USE_AURA)
 #include "ui/aura/window.h"
@@ -270,7 +273,24 @@ ExtensionPopup::ExtensionPopup(
       deferred_close_weak_ptr_factory_(this) {
   g_last_popup_for_testing = this;
   SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
-  set_use_round_corners(false);
+
+  // Read custom corner radius from extension manifest.
+  const extensions::ExtensionRegistry* registry =
+      extensions::ExtensionRegistry::Get(
+          host_->host_contents()->GetBrowserContext());
+  const extensions::Extension* extension =
+      registry ? registry->GetInstalledExtension(host_->extension_id())
+               : nullptr;
+  const extensions::ActionInfo* action =
+      extension ? extensions::ActionInfo::GetExtensionActionInfo(extension)
+                : nullptr;
+  if (action && action->corner_radius.has_value()) {
+    corner_radius_ = action->corner_radius.value();
+    set_corner_radius(corner_radius_.value());
+    set_use_round_corners(true);
+  } else {
+    set_use_round_corners(false);
+  }
 
   set_margins(gfx::Insets());
   SetLayoutManager(std::make_unique<views::FillLayout>());

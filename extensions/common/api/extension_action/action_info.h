@@ -78,6 +78,9 @@ struct ActionInfo {
   // Whether or not this action was synthesized to force visibility.
   bool synthesized;
 
+  // Corner radius for the popup (optional, 0-100).
+  std::optional<int> corner_radius;
+
   // Icon Variants can be defined here in action or at manifest.json top level.
   std::optional<ExtensionIconVariants> icon_variants;
 };
