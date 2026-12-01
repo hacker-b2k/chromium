@@ -14,6 +14,7 @@
 #include "base/check.h"
 #include "base/check_op.h"
 #include "base/containers/fixed_flat_set.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/json/json_writer.h"
@@ -28,6 +29,7 @@
 #include "chrome/browser/ai/ai_context_bound_object.h"
 #include "chrome/browser/ai/ai_manager.h"
 #include "chrome/browser/ai/features.h"
+#include "components/code_execution/features.h"
 #include "components/on_device_ai/ai_utils.h"
 #include "components/optimization_guide/core/model_execution/multimodal_message.h"
 #include "components/optimization_guide/core/model_execution/on_device_capability.h"
@@ -202,6 +204,50 @@ on_device_model::mojom::AppendOptionsPtr MakeAppendOptions(
   return append_options;
 }
 
+// Upper bound on model -> tool -> model rounds for a single prompt. Prevents a
+// model that keeps asking for code execution from looping forever.
+constexpr int kMaxToolIterations = 8;
+
+// Schema for the `run_code` tool.
+blink::mojom::AILanguageModelToolDeclarationPtr MakeRunCodeDeclaration() {
+  base::DictValue schema;
+  schema.Set("type", "object");
+  base::DictValue properties;
+  base::DictValue code;
+  code.Set("type", "string");
+  code.Set("description",
+           "JavaScript to execute. Must be synchronous. The value of the last "
+           "expression, plus any console output, is returned.");
+  properties.Set("code", std::move(code));
+  schema.Set("properties", std::move(properties));
+  base::ListValue required;
+  required.Append("code");
+  schema.Set("required", std::move(required));
+
+  auto declaration = blink::mojom::AILanguageModelToolDeclaration::New();
+  declaration->name = code_execution::kRunCodeToolName;
+  declaration->description =
+      "Execute a JavaScript snippet in a sandbox and return its output. Use "
+      "this to compute results, transform data, or check behavior instead of "
+      "guessing.";
+  declaration->input_schema = std::move(schema);
+  return declaration;
+}
+
+// True when every call in `tool_calls` is a browser-implemented tool that can be
+// executed here instead of being handed to the page.
+bool CanHandleToolCallsLocally(
+    const std::vector<on_device_model::mojom::ToolCallPtr>& tool_calls) {
+  if (tool_calls.empty() ||
+      !base::FeatureList::IsEnabled(
+          code_execution::features::kCodeExecutionTool)) {
+    return false;
+  }
+  return std::ranges::all_of(tool_calls, [](const auto& call) {
+    return call && call->name == code_execution::kRunCodeToolName;
+  });
+}
+
 }  // namespace
 
 // Contains state for a currently active prompt call. Makes sure everything is
@@ -223,12 +269,28 @@ class AILanguageModel::PromptState
       on_device_model::mojom::InputPtr input,
       on_device_model::mojom::ResponseConstraintPtr constraint,
       base::WeakPtr<OptimizationGuideLogger> logger,
-      Mode mode)
+      Mode mode,
+      bool handles_tool_calls_locally = false)
       : responder_(std::move(responder)),
         input_(std::move(input)),
         constraint_(std::move(constraint)),
         logger_(std::move(logger)),
-        mode_(mode) {
+        mode_(mode),
+        handles_tool_calls_locally_(handles_tool_calls_locally) {
+    responder_.set_disconnect_with_reason_handler(
+        base::BindOnce(&PromptState::OnDisconnect, base::Unretained(this)));
+  }
+
+  // Start a follow-up round (after tool responses were appended) using an
+  // already-open responder owned by the caller.
+  PromptState(mojo::Remote<blink::mojom::ModelStreamingResponder> responder,
+              on_device_model::mojom::InputPtr input,
+              base::WeakPtr<OptimizationGuideLogger> logger)
+      : responder_(std::move(responder)),
+        input_(std::move(input)),
+        logger_(std::move(logger)),
+        mode_(Mode::kAppendAndGenerate),
+        handles_tool_calls_locally_(true) {
     responder_.set_disconnect_with_reason_handler(
         base::BindOnce(&PromptState::OnDisconnect, base::Unretained(this)));
   }
@@ -338,6 +400,10 @@ class AILanguageModel::PromptState
   std::vector<on_device_model::mojom::ToolCallPtr> TakeToolCalls() {
     return std::move(tool_calls_);
   }
+  bool has_tool_calls() const { return !tool_calls_.empty(); }
+  bool handles_tool_calls_locally() const {
+    return handles_tool_calls_locally_;
+  }
   const std::string& response() const { return full_response_; }
   // The total token count for this request including input and output tokens.
   uint32_t token_count() const { return token_count_; }
@@ -427,11 +493,9 @@ class AILanguageModel::PromptState
 
   void OnToolCalls(
       std::vector<on_device_model::mojom::ToolCallPtr> tool_calls) override {
-    // Forward tool calls from the model.
-    if (!responder_) {
-      return;
-    }
-
+    // Always record the calls so `AILanguageModel` can decide what to do with
+    // them. When the browser handles a tool itself (the `run_code` sandbox), it
+    // executes the call and regenerates instead of forwarding to the page.
     if (logger_ && logger_->ShouldEnableDebugLogs()) {
       for (const auto& tc : tool_calls) {
         std::string arguments_json;
@@ -446,18 +510,12 @@ class AILanguageModel::PromptState
       }
     }
 
-    // Convert on_device_model::mojom::ToolCall to blink::mojom::ToolCall.
-    std::vector<blink::mojom::ToolCallPtr> blink_tool_calls;
-    blink_tool_calls.reserve(tool_calls.size());
+    // Record the calls only. `AILanguageModel` decides whether the browser runs
+    // them in the sandbox or hands them to the page, and forwards them to the
+    // page immediately before the response completes so ordering is preserved.
     for (auto& tc : tool_calls) {
       tool_calls_.push_back(tc->Clone());
-      auto blink_tc = blink::mojom::ToolCall::New();
-      blink_tc->call_id = std::move(tc->call_id);
-      blink_tc->name = std::move(tc->name);
-      blink_tc->arguments = std::move(tc->arguments);
-      blink_tool_calls.push_back(std::move(blink_tc));
     }
-    responder_->OnToolCalls(std::move(blink_tool_calls));
   }
 
   void RunCallback() {
@@ -497,6 +555,8 @@ class AILanguageModel::PromptState
   // The maximum number of tokens allowed for output.
   uint32_t max_output_tokens_ = 0;
   Mode mode_;
+  // True when the browser executes the model's tool calls itself.
+  bool handles_tool_calls_locally_ = false;
 
   std::optional<optimization_guide::OnDeviceRequestTelemetryLogger>
       telemetry_logger_;
@@ -614,6 +674,7 @@ AILanguageModel::GetDefaultSupportedLanguageBaseCodes() {
 
 AILanguageModel::AILanguageModel(
     AIContextBoundObjectSet& context_bound_object_set,
+    content::BrowserContext* browser_context,
     on_device_model::mojom::SessionParamsPtr session_params,
     base::WeakPtr<optimization_guide::ModelClient> model_client,
     mojo::PendingRemote<on_device_model::mojom::Session> session,
@@ -623,7 +684,8 @@ AILanguageModel::AILanguageModel(
       session_params_(std::move(session_params)),
       context_bound_object_set_(context_bound_object_set),
       model_client_(std::move(model_client)),
-      logger_(std::move(logger)) {
+      logger_(std::move(logger)),
+      browser_context_(browser_context) {
   context_ = std::make_unique<Context>(GetTotalModelTokens());
   // TODO(crbug.com/415808003): Should we handle crashes?
   initial_session_.reset_on_disconnect();
@@ -673,6 +735,16 @@ void AILanguageModel::Initialize(
     mojo::PendingRemote<blink::mojom::AIManagerCreateLanguageModelClient>
         create_client) {
   tools_ = std::move(tools);
+
+  // Add browser-implemented tools unless the page already declared one with the
+  // same name (page declarations win).
+  for (auto& builtin : GetBuiltinToolDeclarations()) {
+    const bool already_declared = std::ranges::any_of(
+        tools_, [&](const auto& tool) { return tool->name == builtin->name; });
+    if (!already_declared) {
+      tools_.push_back(std::move(builtin));
+    }
+  }
 
   // If tools are provided but no system prompt exists, prepend a synthetic
   // system prompt so tool declarations have a place to be embedded.
@@ -920,8 +992,8 @@ void AILanguageModel::ForkInternal(
   mojo::PendingRemote<on_device_model::mojom::Session> session;
   initial_session_->Clone(session.InitWithNewPipeAndPassReceiver());
   auto clone = std::make_unique<AILanguageModel>(
-      *context_bound_object_set_, session_params_.Clone(), model_client_,
-      std::move(session), logger_);
+      *context_bound_object_set_, browser_context_, session_params_.Clone(),
+      model_client_, std::move(session), logger_);
   clone->context_ = std::make_unique<Context>(*context_);
 
   clone->tools_ = mojo::Clone(tools_);
@@ -1029,15 +1101,19 @@ void AILanguageModel::OnPromptOutputComplete() {
   item.tokens = prompt_state_->token_count();
   item.input = prompt_state_->TakeInput();
 
+  std::vector<on_device_model::mojom::ToolCallPtr> tool_calls;
   if (prompt_state_->mode() == PromptState::Mode::kAppendAndGenerate) {
     item.input->pieces.push_back(
         InputPiece::NewText(prompt_state_->response()));
-    for (auto& tool_call : prompt_state_->TakeToolCalls()) {
+    tool_calls = prompt_state_->TakeToolCalls();
+    for (const auto& tool_call : tool_calls) {
       item.input->pieces.push_back(
-          InputPiece::NewToolCall(std::move(tool_call)));
+          InputPiece::NewToolCall(tool_call->Clone()));
     }
     item.input->pieces.push_back(InputPiece::NewToken(ml::Token::kEnd));
   }
+  const bool handle_tool_calls = prompt_state_->handles_tool_calls_locally() ||
+                                 CanHandleToolCallsLocally(tool_calls);
 
   auto responder = prompt_state_->TakeResponder();
   auto result = context_->AddContextItem(std::move(item));
@@ -1063,11 +1139,164 @@ void AILanguageModel::OnPromptOutputComplete() {
   }
   uint32_t total_tokens =
       context_->non_evictable_tokens() + context_->evictable_tokens();
+
+  // If the model asked for tools that the browser implements, run them and
+  // generate again instead of completing this response. These calls are NOT
+  // forwarded to the page: the browser owns them.
+  if (handle_tool_calls && !tool_calls.empty() &&
+      tool_iterations_ < kMaxToolIterations) {
+    StartToolRound(std::move(tool_calls), std::move(responder));
+    return;
+  }
+
+  tool_iterations_ = 0;
+
+  // Calls the browser does not own go to the page, which runs them and feeds
+  // the results back with a later Append()/Prompt() call.
+  if (!handle_tool_calls && !tool_calls.empty()) {
+    std::vector<blink::mojom::ToolCallPtr> blink_tool_calls;
+    blink_tool_calls.reserve(tool_calls.size());
+    for (const auto& tc : tool_calls) {
+      auto blink_tc = blink::mojom::ToolCall::New();
+      blink_tc->call_id = tc->call_id;
+      blink_tc->name = tc->name;
+      blink_tc->arguments = tc->arguments.Clone();
+      blink_tool_calls.push_back(std::move(blink_tc));
+    }
+    responder->OnToolCalls(std::move(blink_tool_calls));
+  }
+
   responder->OnCompletion(blink::mojom::ModelExecutionContextInfo::New(
       total_tokens, prompt_state_->response_token_count()));
   if (model_client_) {
     model_client_->solution().ReportHealthyCompletion();
   }
+}
+
+// static
+std::vector<blink::mojom::AILanguageModelToolDeclarationPtr>
+AILanguageModel::GetBuiltinToolDeclarations() {
+  std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> result;
+  if (base::FeatureList::IsEnabled(code_execution::features::kCodeExecutionTool)) {
+    result.push_back(MakeRunCodeDeclaration());
+  }
+  return result;
+}
+
+void AILanguageModel::StartToolRound(
+    std::vector<on_device_model::mojom::ToolCallPtr> tool_calls,
+    mojo::Remote<blink::mojom::ModelStreamingResponder> responder) {
+  ++tool_iterations_;
+  pending_tool_calls_ = std::move(tool_calls);
+  pending_tool_responses_.clear();
+  tool_round_responder_ = std::move(responder);
+
+  if (!code_execution_ && browser_context_) {
+    code_execution_ =
+        std::make_unique<code_execution::CodeExecutionController>(
+            browser_context_);
+  }
+
+  RunNextToolCall();
+}
+
+void AILanguageModel::RunNextToolCall() {
+  if (pending_tool_calls_.empty()) {
+    GenerateAfterToolResponses();
+    return;
+  }
+
+  on_device_model::mojom::ToolCallPtr call =
+      std::move(pending_tool_calls_.front());
+  pending_tool_calls_.erase(pending_tool_calls_.begin());
+
+  if (!call) {
+    RunNextToolCall();
+    return;
+  }
+
+  // Unknown tools cannot be executed by the browser; report an error result so
+  // the model can recover.
+  if (call->name != code_execution::kRunCodeToolName || !code_execution_) {
+    auto response = on_device_model::mojom::ToolResponse::New();
+    response->call_id = call->call_id;
+    response->name = call->name;
+    response->error_message =
+        std::make_optional(std::string("unsupported tool: ") + call->name);
+    pending_tool_responses_.push_back(std::move(response));
+    RunNextToolCall();
+    return;
+  }
+
+  const std::string* code = call->arguments.FindString("code");
+  if (!code) {
+    auto response = on_device_model::mojom::ToolResponse::New();
+    response->call_id = call->call_id;
+    response->name = call->name;
+    response->error_message = std::string("missing 'code' argument");
+    pending_tool_responses_.push_back(std::move(response));
+    RunNextToolCall();
+    return;
+  }
+
+  const std::string call_id = call->call_id;
+  const std::string name = call->name;
+  const std::string code_text = *code;
+  code_execution_->RunCode(
+      code_text,
+      base::BindOnce(&AILanguageModel::OnCodeExecutionFinished,
+                     weak_ptr_factory_.GetWeakPtr(), call_id, name));
+}
+
+void AILanguageModel::OnCodeExecutionFinished(
+    const std::string& call_id,
+    const std::string& name,
+    code_execution::CodeExecutionResult result) {
+  auto response = on_device_model::mojom::ToolResponse::New();
+  response->call_id = call_id;
+  response->name = name;
+  if (result.ok()) {
+    response->result = base::Value(result.output);
+  } else {
+    response->error_message = result.error;
+  }
+  pending_tool_responses_.push_back(std::move(response));
+  RunNextToolCall();
+}
+
+void AILanguageModel::GenerateAfterToolResponses() {
+  if (!current_session_ || pending_tool_responses_.empty() ||
+      !tool_round_responder_) {
+    if (tool_round_responder_) {
+      tool_round_responder_->OnCompletion(
+          blink::mojom::ModelExecutionContextInfo::New(0, 0));
+      tool_round_responder_.reset();
+    }
+    return;
+  }
+
+  auto input = on_device_model::mojom::Input::New();
+  for (const auto& response : pending_tool_responses_) {
+    input->pieces.push_back(
+        InputPiece::NewToolResponse(response->Clone()));
+  }
+  input->pieces.push_back(InputPiece::NewToken(ml::Token::kModel));
+  pending_tool_responses_.clear();
+
+  auto prompt_state = std::make_unique<PromptState>(
+      std::move(tool_round_responder_), std::move(input), logger_);
+  prompt_state_ = std::move(prompt_state);
+  std::optional<uint32_t> configured_max_output_tokens =
+      model_client_
+          ? std::make_optional(model_client_->token_limits().max_output_tokens)
+          : std::nullopt;
+  mojo::PendingRemote<on_device_model::mojom::Session> session;
+  current_session_->Clone(session.InitWithNewPipeAndPassReceiver());
+  prompt_state_->AppendAndGenerate(
+      std::move(session),
+      context_->GetAvailableTokens(), configured_max_output_tokens,
+      base::BindOnce(&AILanguageModel::OnPromptOutputComplete,
+                     weak_ptr_factory_.GetWeakPtr()));
 }
 
 void AILanguageModel::AppendInternal(

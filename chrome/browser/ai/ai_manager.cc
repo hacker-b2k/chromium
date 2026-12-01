@@ -1062,8 +1062,8 @@ void AIManager::CreateLanguageModelInternal(
       session.InitWithNewPipeAndPassReceiver(), params.Clone());
 
   auto model = std::make_unique<AILanguageModel>(
-      context_bound_object_set_, std::move(params), std::move(model_client),
-      std::move(session),
+      context_bound_object_set_, browser_context_, std::move(params),
+      std::move(model_client), std::move(session),
       service->GetOptimizationGuideLogger()
           ? service->GetOptimizationGuideLogger()->GetWeakPtr()
           : nullptr);

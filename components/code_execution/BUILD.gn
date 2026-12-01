@@ -10,6 +10,8 @@ source_set("code_execution") {
     "code_execution_result.h",
     "code_execution_selftest.cc",
     "code_execution_selftest.h",
+    "features.cc",
+    "features.h",
     "js_harness.cc",
     "js_harness.h",
     "web_sandbox_backend.cc",

@@ -18,6 +18,7 @@
 #include "components/code_execution/js_harness.h"
 #include "content/public/browser/media_stream_request.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/web_contents.h"
@@ -39,8 +40,9 @@ namespace {
 constexpr int32_t kSandboxWorldId =
     content::ISOLATED_WORLD_ID_CONTENT_END + 9;
 
-// Empty page; all real work happens through `__cexRun`.
-constexpr char kSandboxUrl[] = "data:text/html;charset=utf-8,<html><body></body></html>";
+// Empty page; all real work happens through `__cexRun`. `about:blank` commits
+// synchronously and needs no network stack, unlike a data: URL.
+constexpr char kSandboxUrl[] = "about:blank";
 
 std::string QuoteAsJsString(const std::string& text) {
   std::string quoted;
@@ -89,6 +91,7 @@ WebSandboxBackend::WebSandboxBackend(content::BrowserContext* browser_context)
 
 WebSandboxBackend::~WebSandboxBackend() {
   watchdog_.Stop();
+  harness_poll_.Stop();
   DestroyContents();
 }
 
@@ -111,6 +114,7 @@ void WebSandboxBackend::CreateContents() {
 void WebSandboxBackend::DestroyContents() {
   harness_ready_ = false;
   initializing_ = false;
+  harness_poll_.Stop();
   if (!web_contents_) {
     return;
   }
@@ -137,11 +141,70 @@ void WebSandboxBackend::Run(const std::string& code,
   }
   if (harness_ready_) {
     StartPendingRun();
+    return;
   }
-  // Otherwise DocumentOnLoadCompletedInPrimaryMainFrame() starts it.
+  // Kick off installation directly instead of waiting for a navigation
+  // callback: retries cover the case where the document is not ready yet.
+  InstallHarness();
+}
+
+void WebSandboxBackend::DidStartNavigation(
+    content::NavigationHandle* navigation_handle) {
+  if (!navigation_handle->IsInPrimaryMainFrame()) {
+    return;
+  }
+  // A new document is coming; whatever harness existed is gone.
+  harness_ready_ = false;
+  harness_install_attempts_ = 0;
+}
+
+void WebSandboxBackend::DidFinishNavigation(
+    content::NavigationHandle* navigation_handle) {
+  if (!navigation_handle->IsInPrimaryMainFrame() ||
+      !navigation_handle->HasCommitted()) {
+    return;
+  }
+  InstallHarness();
 }
 
 void WebSandboxBackend::DocumentOnLoadCompletedInPrimaryMainFrame() {
+  InstallHarness();
+}
+
+namespace {
+// The renderer may not have a document ready the instant the WebContents is
+// created, and the execute-JavaScript callback is not guaranteed to arrive when
+// the script cannot run. Poll instead of trusting a single callback.
+constexpr int kMaxHarnessInstallAttempts = 60;
+constexpr base::TimeDelta kHarnessPollInterval = base::Milliseconds(300);
+}  // namespace
+
+void WebSandboxBackend::InstallHarness() {
+  if (!web_contents_ || harness_ready_) {
+    return;
+  }
+  content::RenderFrameHost* frame = web_contents_->GetPrimaryMainFrame();
+  VLOG(1) << "[code_execution] InstallHarness frame=" << frame
+          << " attempts=" << harness_install_attempts_;
+  if (!frame) {
+    return;
+  }
+  // Reinstalling is harmless: the bootstrap simply overwrites the entry point.
+  // `harness_poll_` verifies afterwards; no callback is needed here.
+  frame->ExecuteJavaScriptInIsolatedWorld(
+      base::UTF8ToUTF16(kHarnessBootstrap), base::NullCallback(),
+      kSandboxWorldId);
+
+  // Start the independent poll loop once. It retries until the entry point
+  // actually exists, regardless of whether any callback ever arrives.
+  if (!harness_poll_.IsRunning()) {
+    harness_poll_.Start(FROM_HERE, kHarnessPollInterval,
+                        base::BindRepeating(&WebSandboxBackend::ProbeHarness,
+                                            weak_factory_.GetWeakPtr()));
+  }
+}
+
+void WebSandboxBackend::ProbeHarness() {
   if (!web_contents_ || harness_ready_) {
     return;
   }
@@ -149,19 +212,47 @@ void WebSandboxBackend::DocumentOnLoadCompletedInPrimaryMainFrame() {
   if (!frame) {
     return;
   }
-  initializing_ = false;
-  frame->ExecuteJavaScriptInIsolatedWorld(
-      base::UTF8ToUTF16(kHarnessBootstrap),
-      base::BindOnce(&WebSandboxBackend::OnHarnessInstalled,
-                     weak_factory_.GetWeakPtr()),
-      kSandboxWorldId);
-}
 
-void WebSandboxBackend::OnHarnessInstalled(base::Value ignored_result) {
-  harness_ready_ = true;
-  if (!pending_callback_.is_null()) {
-    StartPendingRun();
+  ++harness_install_attempts_;
+  if (harness_install_attempts_ > kMaxHarnessInstallAttempts) {
+    VLOG(1) << "[code_execution] harness never installed";
+    harness_poll_.Stop();
+    if (!pending_callback_.is_null()) {
+      CodeExecutionResult result;
+      result.error = "sandbox harness failed to initialize";
+      Finish(std::move(result));
+    }
+    return;
   }
+
+  const std::string probe = std::string("typeof self.") + kHarnessEntryPoint;
+  frame->ExecuteJavaScriptInIsolatedWorld(
+      base::UTF8ToUTF16(probe),
+      base::BindOnce(
+          [](base::WeakPtr<WebSandboxBackend> self, base::Value value) {
+            // Many probes can be in flight at once; once one succeeds the rest
+            // must be ignored, otherwise each late reply re-arms the loop.
+            if (!self || self->harness_ready_) {
+              return;
+            }
+            const std::string* type =
+                value.is_string() ? value.GetIfString() : nullptr;
+            VLOG(1) << "[code_execution] probe attempt "
+                    << self->harness_install_attempts_ << " -> "
+                    << (type ? *type : std::string("<not a string>"));
+            if (type && *type == "function") {
+              self->harness_ready_ = true;
+              self->harness_poll_.Stop();
+              if (!self->pending_callback_.is_null()) {
+                self->StartPendingRun();
+              }
+              return;
+            }
+            // Not there yet: reinstall and poll again.
+            self->InstallHarness();
+          },
+          weak_factory_.GetWeakPtr()),
+      kSandboxWorldId);
 }
 
 void WebSandboxBackend::StartPendingRun() {

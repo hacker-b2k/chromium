@@ -13,10 +13,13 @@
 #include "base/containers/flat_set.h"
 #include "base/containers/queue.h"
 #include "base/functional/callback_forward.h"
+#include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/types/expected.h"
 #include "chrome/browser/ai/ai_context_bound_object.h"
 #include "chrome/browser/ai/ai_context_bound_object_set.h"
+#include "components/code_execution/code_execution_controller.h"
+#include "components/code_execution/code_execution_result.h"
 #include "components/on_device_ai/ai_utils.h"
 #include "components/optimization_guide/core/model_execution/model_broker_client.h"
 #include "components/optimization_guide/core/model_execution/on_device_capability.h"
@@ -30,6 +33,10 @@
 #include "third_party/blink/public/mojom/ai/ai_language_model.mojom.h"
 #include "third_party/blink/public/mojom/ai/ai_manager.mojom-forward.h"
 #include "third_party/blink/public/mojom/ai/model_streaming_responder.mojom.h"
+
+namespace content {
+class BrowserContext;
+}  // namespace content
 
 // The implementation of `blink::mojom::AILanguageModel`, which exposes the APIs
 // for model execution.
@@ -126,6 +133,7 @@ class AILanguageModel : public AIContextBoundObject,
   };
 
   AILanguageModel(AIContextBoundObjectSet& context_bound_object_set,
+                  content::BrowserContext* browser_context,
                   on_device_model::mojom::SessionParamsPtr session_params,
                   base::WeakPtr<optimization_guide::ModelClient> model_client,
                   mojo::PendingRemote<on_device_model::mojom::Session> session,
@@ -223,6 +231,21 @@ class AILanguageModel : public AIContextBoundObject,
       base::OnceCallback<void(std::optional<uint32_t>)> callback);
   void EnsureSessionConnected();
 
+  // Tool-call loop. When the model emits tool calls, the browser executes any
+  // that it supports (currently `run_code`), appends the responses to the
+  // session, and generates again, up to kMaxToolIterations rounds.
+  void StartToolRound(
+      std::vector<on_device_model::mojom::ToolCallPtr> tool_calls,
+      mojo::Remote<blink::mojom::ModelStreamingResponder> responder);
+  void RunNextToolCall();
+  void OnCodeExecutionFinished(const std::string& call_id,
+                               const std::string& name,
+                               code_execution::CodeExecutionResult result);
+  void GenerateAfterToolResponses();
+  // Builds a `run_code` schema declaration if the feature is enabled.
+  static std::vector<blink::mojom::AILanguageModelToolDeclarationPtr>
+  GetBuiltinToolDeclarations();
+
   // These methods are used for implementing queueing.
   using QueueCallback = base::OnceCallback<void(base::OnceClosure)>;
   void AddToQueue(QueueCallback task);
@@ -262,6 +285,24 @@ class AILanguageModel : public AIContextBoundObject,
   std::unique_ptr<PromptState> prompt_state_;
 
   base::WeakPtr<OptimizationGuideLogger> logger_;
+
+  // Owns the sandboxed JavaScript runner used by the `run_code` tool. Created
+  // lazily on first use; null when the feature is off or no browser context was
+  // supplied.
+  std::unique_ptr<code_execution::CodeExecutionController> code_execution_;
+
+  // Context used to create the sandbox; may be null in tests.
+  raw_ptr<content::BrowserContext> browser_context_ = nullptr;
+
+  // Tool calls emitted by the model that still need a response.
+  std::vector<on_device_model::mojom::ToolCallPtr> pending_tool_calls_;
+  // Responses collected for `pending_tool_calls_`.
+  std::vector<on_device_model::mojom::ToolResponsePtr> pending_tool_responses_;
+  // Kept while a tool round runs so the prompt can continue afterwards.
+  mojo::Remote<blink::mojom::ModelStreamingResponder> tool_round_responder_;
+
+  // Number of tool rounds executed for the in-flight prompt.
+  int tool_iterations_ = 0;
 
   mojo::Receiver<blink::mojom::AILanguageModel> receiver_{this};
 

@@ -20,6 +20,7 @@
 
 namespace content {
 class BrowserContext;
+class NavigationHandle;
 class WebContents;
 }  // namespace content
 
@@ -89,6 +90,8 @@ class WebSandboxBackend : public content::WebContentsDelegate,
   bool ShouldAllowLazyLoad() override;
 
   // content::WebContentsObserver:
+  void DidStartNavigation(content::NavigationHandle* navigation_handle) override;
+  void DidFinishNavigation(content::NavigationHandle* navigation_handle) override;
   void DocumentOnLoadCompletedInPrimaryMainFrame() override;
   void PrimaryMainFrameRenderProcessGone(
       base::TerminationStatus status) override;
@@ -97,7 +100,8 @@ class WebSandboxBackend : public content::WebContentsDelegate,
  private:
   void CreateContents();
   void DestroyContents();
-  void OnHarnessInstalled(base::Value ignored_result);
+  void InstallHarness();
+  void ProbeHarness();
   void StartPendingRun();
   void OnRunFinished(base::Value result);
   void OnWatchdogFired();
@@ -106,8 +110,14 @@ class WebSandboxBackend : public content::WebContentsDelegate,
   raw_ptr<content::BrowserContext> browser_context_;
   std::unique_ptr<content::WebContents> web_contents_;
   bool harness_ready_ = false;
+  int harness_install_attempts_ = 0;
   bool initializing_ = false;
   bool watchdog_fired_ = false;
+
+  // Polls until the harness entry point exists. Independent of any callback,
+  // because the renderer may silently drop execute-JS requests before its
+  // document is ready.
+  base::RepeatingTimer harness_poll_;
 
   // Queued run (code is stored until the harness is ready).
   std::string pending_code_;
