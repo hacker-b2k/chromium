@@ -98,6 +98,7 @@
 #include "components/embedder_support/origin_trials/component_updater_utils.h"
 #include "components/embedder_support/origin_trials/origin_trials_settings_storage.h"
 #include "components/heap_profiling/in_process/heap_profiler_controller.h"
+#include "components/code_execution/code_execution_selftest.h"
 #include "components/keyed_service/content/browser_context_dependency_manager.h"
 #include "components/language/content/browser/geo_language_provider.h"
 #include "components/language/core/browser/language_usage_metrics.h"
@@ -1608,6 +1609,13 @@ void ChromeBrowserMainParts::PostProfileInit(Profile* profile,
 
   for (auto& chrome_extra_part : chrome_extra_parts_) {
     chrome_extra_part->PostProfileInit(profile, is_initial_profile);
+  }
+
+  // Development aid: exercise the code-execution sandbox end to end.
+  if (is_initial_profile &&
+      base::CommandLine::ForCurrentProcess()->HasSwitch(
+          "code-execution-selftest")) {
+    code_execution::RunSelfTestForProfile(profile);
   }
 
 #if BUILDFLAG(IS_WIN)

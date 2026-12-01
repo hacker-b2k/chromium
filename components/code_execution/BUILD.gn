@@ -1,0 +1,26 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+source_set("code_execution") {
+  sources = [
+    "code_execution_controller.cc",
+    "code_execution_controller.h",
+    "code_execution_result.cc",
+    "code_execution_result.h",
+    "code_execution_selftest.cc",
+    "code_execution_selftest.h",
+    "js_harness.cc",
+    "js_harness.h",
+    "web_sandbox_backend.cc",
+    "web_sandbox_backend.h",
+  ]
+
+  deps = [
+    "//base",
+    "//content/public/browser",
+    "//content/public/common",
+    "//ui/base",
+    "//url",
+  ]
+}

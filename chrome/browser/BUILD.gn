@@ -1298,6 +1298,7 @@ source_set("core") {
     "//components/color",
     "//components/commerce/content/browser",
     "//components/commerce/core:feature_list",
+    "//components/code_execution",
     "//components/commerce/core/internals/mojom:mojo_bindings",
     "//components/compose/core/browser:features",
     "//components/content_capture/browser",
